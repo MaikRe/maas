@@ -61,6 +61,7 @@ from maasserver.exceptions import (
     NodeStateViolation,
     PowerProblem,
     StaticIPAddressExhaustion,
+    StaticIPAddressUnavailable,
 )
 from maasserver.models import (
     Bcache,
@@ -9527,6 +9528,149 @@ class TestNode_Start(MAASTransactionServerTestCase):
         auto_ip = reload_object(auto_ip)
         self.assertEqual(third_ip.ip, auto_ip.ip)
         self.assertIsNone(auto_ip.temp_expires_on)
+
+    def _setup_rack_for_ip_check(self, node_interface, subnet):
+        rack = factory.make_RackController()
+        rack.current_config.interface_set.all().delete()
+        rackif = factory.make_Interface(vlan=node_interface.vlan, node=rack)
+        rackif.neighbour_discovery_state = True
+        with post_commit_hooks:
+            rackif.save()
+            rackif.link_subnet(
+                INTERFACE_LINK_TYPE.STATIC,
+                subnet,
+                factory.pick_ip_in_Subnet(subnet),
+            )
+        client = Mock()
+        client.ident = rack.system_id
+        self.patch(node_module, "getAllClients").return_value = [client]
+        return client
+
+    def _answer_ip_check(self, client, mac_address):
+        def check_ips(command, ip_addresses):
+            return defer.succeed(
+                {
+                    "ip_addresses": [
+                        {
+                            "ip_address": ip["ip_address"],
+                            "used": True,
+                            "mac_address": mac_address,
+                        }
+                        for ip in ip_addresses
+                    ]
+                }
+            )
+
+        client.side_effect = check_ips
+
+    def _make_node_for_ip_check(self, user, is_dpu, reserve_ip):
+        node = self.make_acquired_node_with_interface(
+            user, power_type="manual"
+        )
+        if is_dpu:
+            node.is_dpu = True
+            node.save()
+        node_interface = node.get_boot_interface()
+        [auto_ip] = node_interface.ip_addresses.filter(
+            alloc_type=IPADDRESS_TYPE.AUTO
+        )
+        reserved_ip = None
+        if reserve_ip:
+            reserved_ip = factory.make_ReservedIP(
+                ip=factory.pick_ip_in_Subnet(auto_ip.subnet),
+                subnet=auto_ip.subnet,
+                mac_address=node_interface.mac_address,
+            )
+        client = self._setup_rack_for_ip_check(node_interface, auto_ip.subnet)
+        return node, node_interface, auto_ip, reserved_ip, client
+
+    def test_claims_dpu_reserved_ip_in_use_by_own_interface(self):
+        user = factory.make_User()
+        node, node_interface, auto_ip, reserved_ip, client = (
+            self._make_node_for_ip_check(user, is_dpu=True, reserve_ip=True)
+        )
+        self._answer_ip_check(client, node_interface.mac_address.upper())
+
+        with post_commit_hooks:
+            node.start(user)
+
+        auto_ip = reload_object(auto_ip)
+        self.assertEqual(reserved_ip.ip, auto_ip.ip)
+        self.assertIsNone(auto_ip.temp_expires_on)
+
+    def test_claims_dpu_reserved_ip_in_use_by_other_mac_fails(self):
+        user = factory.make_User()
+        node, _, _, _, client = self._make_node_for_ip_check(
+            user, is_dpu=True, reserve_ip=True
+        )
+        self._answer_ip_check(client, factory.make_mac_address())
+
+        with self.assertRaisesRegex(
+            StaticIPAddressUnavailable, r"seems to be in use by another host"
+        ):
+            with post_commit_hooks:
+                node.start(user)
+
+    def test_claims_dpu_auto_ip_in_use_by_own_interface(self):
+        user = factory.make_User()
+        node, node_interface, auto_ip, _, client = (
+            self._make_node_for_ip_check(user, is_dpu=True, reserve_ip=False)
+        )
+        self._answer_ip_check(client, node_interface.mac_address)
+
+        with post_commit_hooks:
+            node.start(user)
+
+        auto_ip = reload_object(auto_ip)
+        self.assertIsNotNone(auto_ip.ip)
+        self.assertIsNone(auto_ip.temp_expires_on)
+        self.assertEqual(1, client.call_count)
+
+    def test_claims_non_dpu_reserved_ip_in_use_by_own_interface_fails(self):
+        user = factory.make_User()
+        node, node_interface, _, _, client = self._make_node_for_ip_check(
+            user, is_dpu=False, reserve_ip=True
+        )
+        self._answer_ip_check(client, node_interface.mac_address)
+
+        with self.assertRaisesRegex(
+            StaticIPAddressUnavailable, r"seems to be in use by another host"
+        ):
+            with post_commit_hooks:
+                node.start(user)
+
+    def test_claims_non_dpu_auto_ip_in_use_by_own_interface_is_skipped(self):
+        user = factory.make_User()
+        node, node_interface, auto_ip, _, client = (
+            self._make_node_for_ip_check(user, is_dpu=False, reserve_ip=False)
+        )
+        answered = []
+
+        def check_ips(command, ip_addresses):
+            results = []
+            for ip in ip_addresses:
+                used = not answered
+                answered.append(ip["ip_address"])
+                results.append(
+                    {
+                        "ip_address": ip["ip_address"],
+                        "used": used,
+                        "mac_address": node_interface.mac_address
+                        if used
+                        else None,
+                    }
+                )
+            return defer.succeed({"ip_addresses": results})
+
+        client.side_effect = check_ips
+
+        with post_commit_hooks:
+            node.start(user)
+
+        auto_ip = reload_object(auto_ip)
+        self.assertEqual(2, client.call_count)
+        self.assertNotEqual(answered[0], auto_ip.ip)
+        self.assertEqual(answered[1], auto_ip.ip)
 
     def test_claims_auto_ip_addresses_skips_used_ip_discovery_disabled(self):
         user = factory.make_User()

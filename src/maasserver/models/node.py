@@ -74,6 +74,7 @@ from twisted.internet.error import ConnectionDone
 from twisted.python.failure import Failure
 
 from maascommon.constants import NODE_TIMEOUT
+from maascommon.fields import normalise_macaddress
 from maascommon.osystem import BOOT_IMAGE_PURPOSE
 from maascommon.utils.time import systemd_interval_to_seconds
 from maascommon.workflows.deploy import DEPLOY_MANY_WORKFLOW_NAME
@@ -352,6 +353,17 @@ def get_bios_boot_from_bmc(bmc):
         return "pxe"
     else:
         return None
+
+
+def _ip_used_by_own_interface(ip_obj, used_by_mac):
+    if not used_by_mac:
+        return False
+    used_by_mac = normalise_macaddress(used_by_mac)
+    return any(
+        interface.mac_address
+        and normalise_macaddress(interface.mac_address) == used_by_mac
+        for interface in ip_obj.interface_set.all()
+    )
 
 
 def generate_node_system_id():
@@ -4835,7 +4847,12 @@ class Node(CleanSave, TimestampedModel):
                     # temporary or to mark the IP address as discovered.
                     for ip_result in check_result["ip_addresses"]:
                         ip_obj = ip_to_obj[ip_result["ip_address"]]
-                        if ip_result["used"]:
+                        if ip_result["used"] and not (
+                            self.is_dpu
+                            and _ip_used_by_own_interface(
+                                ip_obj, ip_result.get("mac_address")
+                            )
+                        ):
                             attempted_ips.add(ip_obj.ip)
                             # lp:2024242: Do not add the neighbour: the network
                             # discovery service will detect the traffic and
